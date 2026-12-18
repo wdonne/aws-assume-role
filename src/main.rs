@@ -10,11 +10,11 @@ use aws_sdk_sts::operation::get_caller_identity::GetCallerIdentityError;
 use aws_sdk_sts::types::Credentials;
 use base64::prelude::BASE64_STANDARD;
 use base64::{DecodeError, Engine};
-use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::api::{Patch, PatchParams};
 use kube::runtime::controller::Action;
 use kube::runtime::watcher;
@@ -22,7 +22,7 @@ use kube::{Api, Client, Resource, ResourceExt};
 use kube_operator_util::status::set_ready;
 use kube_operator_util::util::{report_reconciliation, serial_controller};
 use log::info;
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::aws_lc_rs::default_provider;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -34,7 +34,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const DEFAULT_DURATION: i32 = 900;
-const VERSION: &str = "1.0.5";
+const VERSION: &str = "1.0.8";
 
 struct Data {
     account_id: String,
@@ -75,7 +75,7 @@ enum OperatorError {
 
 async fn account_id(
     sts_client: &aws_sdk_sts::Client,
-) -> Result<String, SdkError<GetCallerIdentityError>> {
+) -> Result<String, Box<SdkError<GetCallerIdentityError>>> {
     Ok(sts_client
         .get_caller_identity()
         .send()
@@ -84,15 +84,12 @@ async fn account_id(
         .unwrap())
 }
 
-fn almost_expired(obj: &AWSAssumeRole, last_update: &DateTime<Utc>) -> bool {
-    Utc::now()
-        > *last_update
-            + TimeDelta::try_seconds(almost_expired_seconds(obj) as i64)
-                .map_or(TimeDelta::zero(), |s| s)
+fn almost_expired(obj: &AWSAssumeRole, last_update: &Timestamp) -> bool {
+    Timestamp::now() > *last_update + SignedDuration::from_secs(almost_expired_seconds(obj) as i64)
 }
 
 fn almost_expired_seconds(obj: &AWSAssumeRole) -> u64 {
-    (obj.spec.duration_seconds.map_or(DEFAULT_DURATION, |d| d) as f32 * 0.9).round() as u64
+    (obj.spec.duration_seconds.unwrap_or(DEFAULT_DURATION) as f32 * 0.9).round() as u64
 }
 
 async fn aws_credentials(
@@ -107,7 +104,7 @@ async fn aws_credentials(
             assume_role
                 .spec
                 .duration_seconds
-                .map_or(DEFAULT_DURATION, |d| d),
+                .unwrap_or(DEFAULT_DURATION),
         )
         .role_session_name(Uuid::new_v4())
         .send()
@@ -289,7 +286,11 @@ async fn patch_secret(obj: &AWSAssumeRole, ctx: &Data) -> Result<Secret, Operato
 
     info!(
         "Updating secret {}",
-        &secret.metadata.name.as_ref().unwrap()
+        secret
+            .metadata
+            .name
+            .as_ref()
+            .unwrap_or(&"unknown".to_string())
     );
 
     api.patch(
@@ -356,9 +357,12 @@ fn secret_type(obj: &AWSAssumeRole) -> String {
 }
 
 fn should_update(obj: &AWSAssumeRole, secret_exists: bool) -> bool {
-    let last = obj.status.as_ref().and_then(|s| s.last_success());
-
-    !secret_exists || last.is_none() || almost_expired(obj, &last.unwrap())
+    !secret_exists
+        || obj
+            .status
+            .as_ref()
+            .and_then(|s| s.last_success())
+            .is_none_or(|l| almost_expired(obj, &l))
 }
 
 fn source_message(error: &dyn Error) -> String {
